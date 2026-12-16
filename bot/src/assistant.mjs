@@ -1,4 +1,4 @@
-import { UserError } from './telegram.mjs';
+import { UserError } from './media.mjs';
 
 const nullableDate = { type: ['string', 'null'] };
 const object = (properties) => ({

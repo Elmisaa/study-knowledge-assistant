@@ -7,7 +7,8 @@ import { calendar, interpret } from '../src/assistant.mjs';
 import { relevantPassages } from '../src/github.mjs';
 
 const fixture = readFileSync(new URL('../../demo-vault/vault/Конспекты/Структура защиты.md', import.meta.url), 'utf8');
-const migration = readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8');
+const migrations = ['0001_initial.sql', '0002_messenger_ids.sql'].map((name) =>
+  readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
 const mockActions = [
   { kind: 'task', title: 'Подготовить слайды', body: '', due: '2026-12-18' },
   { kind: 'note', title: 'Начало защиты', body: 'Начать с демонстрации бота.', due: null },
@@ -15,7 +16,7 @@ const mockActions = [
 
 function database() {
   const db = new DatabaseSync(':memory:');
-  db.exec(migration);
+  for (const migration of migrations) db.exec(migration);
   return {
     prepare(sql) {
       const statement = db.prepare(sql);
@@ -39,6 +40,7 @@ function setup(t) {
   const pending = [];
   const background = [];
   const ai = [];
+  const maxCalls = [];
   let writes = 0;
   let raced = false;
   let raceEnabled = false;
@@ -50,6 +52,9 @@ function setup(t) {
     OWNER_ID: '101',
     TELEGRAM_TOKEN: 'testing',
     WEBHOOK_SECRET: 'test-secret',
+    MAX_OWNER_ID: '202',
+    MAX_WEBHOOK_SECRET: 'test-max-secret',
+    MAX_TOKEN: 'test-max-token',
     GITHUB_REPOSITORY: 'test/vault',
     GITHUB_TOKEN: 'testing',
     TEXT_MODEL: 'gemma-test',
@@ -86,6 +91,16 @@ function setup(t) {
         return Response.json({ ok: true, result: { file_path: 'voice/test.oga' } });
       }
       if (route.endsWith('/test.oga')) return new Response(new Uint8Array([79, 103, 103, 83]));
+    }
+    if (request.hostname === 'platform-api2.max.ru') {
+      assert.equal(init.headers.Authorization, 'test-max-token');
+      maxCalls.push({ route, params: request.searchParams, body: JSON.parse(init.body) });
+      return Response.json({ success: true });
+    }
+    if (request.hostname === 'audio.okcdn.ru') {
+      assert.equal(init.headers?.Authorization, undefined);
+      assert.equal(init.redirect, 'manual');
+      return new Response(new Uint8Array([79, 103, 103, 83]));
     }
     if (request.hostname === 'api.github.com') {
       assert.equal(init.headers.Authorization, 'Bearer testing');
@@ -132,6 +147,20 @@ function setup(t) {
     await Promise.all(background.splice(0));
     return response;
   }
+  const maxBase = { timestamp: Date.parse('2026-12-16T12:00:00+03:00') };
+  const maxUser = { user_id: 202, is_bot: false };
+  const maxDialog = { chat_type: 'dialog', chat_id: 345, user_id: 202 };
+
+  async function maxWebhook(update, secret = env.MAX_WEBHOOK_SECRET) {
+    const response = await worker.fetch(new Request('https://worker.example/max', {
+      method: 'POST',
+      headers: { 'X-Max-Bot-Api-Secret': secret },
+      body: JSON.stringify(update),
+    }), env, { waitUntil: (promise) => background.push(promise) });
+    await Promise.all(background.splice(0));
+    return response;
+  }
+
   async function drain() {
     for (const body of pending.splice(0)) {
       let acknowledged = false;
@@ -146,7 +175,17 @@ function setup(t) {
     }
   }
   return {
-    files, replies, pending, ai, webhook, drain, content,
+    files, replies, pending, ai, webhook, drain, content, maxWebhook, maxCalls,
+    maxStart: () => ({ ...maxBase, update_type: 'bot_started', user: maxUser, chat_id: 345 }),
+    maxMessage: (mid, body) => ({
+      ...maxBase, update_type: 'message_created',
+      message: { sender: { ...maxUser }, recipient: { ...maxDialog }, body: { mid, ...body } },
+    }),
+    maxCallback: (id, payload) => ({
+      ...maxBase, update_type: 'message_callback',
+      callback: { callback_id: id, user: maxUser, payload, ...maxBase },
+      message: { recipient: maxDialog },
+    }),
     enableRace: () => { raceEnabled = true; },
     writes: () => writes,
     callback: (id, data) => ({ update_id: id, callback_query: { id: String(id), from, data, message: { chat } } }),
@@ -250,4 +289,97 @@ test('несуществующая дата отвергается до созд
     ] } }) },
   };
   await assert.rejects(interpret(env, 'Напомни о задаче 30 февраля', '2026-02-19'), /Уточни срок/);
+});
+
+test('MAX и Telegram используют одну базу и разные черновики', async (t) => {
+  const app = setup(t);
+  await app.maxWebhook(app.maxStart());
+  await app.drain();
+  assert.match(app.maxCalls.at(-1).body.text, /Пришли голосовое или текст/);
+
+  const voice = app.maxMessage('10101', {
+    attachments: [{ type: 'audio', payload: { url: 'https://audio.okcdn.ru/example.oga?signature=test' } }],
+  });
+  await app.maxWebhook(voice);
+  await app.maxWebhook(voice);
+  await app.webhook({ update_id: 10101, message: app.content({ text: 'Запиши задачу и заметку' }) });
+  await app.drain();
+
+  assert.equal(app.ai.filter(({ name }) => name === 'whisper-test').length, 1);
+  const maxButtons = app.maxCalls.at(-1).body.attachments[0].payload.buttons[0];
+  const maxButton = maxButtons[0].payload;
+  assert.equal(maxButtons[0].type, 'callback');
+  assert.match(maxButton, /^save:max-[a-f0-9]{32}$/);
+  assert.equal(app.replies.at(-1).reply_markup.inline_keyboard[0][0].callback_data, 'save:10101');
+  assert.equal(app.maxCalls.at(-1).params.get('user_id'), '202');
+
+  await app.maxWebhook(app.maxCallback('cross-channel', 'save:10101'));
+  await app.webhook(app.callback(10102, maxButton));
+  await app.drain();
+  assert.equal(app.writes(), 0);
+
+  const confirm = app.maxCallback('save-max', maxButton);
+  await app.maxWebhook(confirm);
+  await app.maxWebhook(confirm);
+  await app.drain();
+  assert.equal(app.maxCalls.filter(({ route, params }) => route === '/answers' && params.get('callback_id') === 'save-max').length, 2);
+  assert.equal(app.writes(), 1);
+  assert.ok([...app.files].some(([path]) => path.startsWith('vault/Задачи/max-')));
+
+  await app.webhook(app.callback(10103, 'save:10101'));
+  await app.drain();
+  assert.equal(app.writes(), 2);
+  assert.ok([...app.files].some(([path]) => path.startsWith('vault/Задачи/10101-')));
+  await app.maxWebhook(app.maxMessage('tasks', { text: '/tasks' }));
+  await app.drain();
+  assert.match(app.maxCalls.at(-1).body.text, /Подготовить слайды/);
+
+  await app.maxWebhook(app.maxMessage('question', { text: 'Что у меня записано о защите?' }));
+  await app.drain();
+  assert.match(app.maxCalls.at(-1).body.text, /Структура защиты\.md/);
+});
+
+test('MAX фильтрует чужой ID, групповой чат и внешние ссылки на аудио', async (t) => {
+  const app = setup(t);
+  const request = app.maxMessage('invalid', { text: 'Секретный запрос' });
+  assert.equal((await app.maxWebhook(request, 'wrong')).status, 403);
+  request.message.sender.user_id = 999;
+  await app.maxWebhook(request);
+  request.message.sender.user_id = 202;
+  request.message.recipient.chat_type = 'chat';
+  await app.maxWebhook(request);
+  assert.equal(app.pending.length, 0);
+
+  const voice = app.maxMessage('external', {
+    attachments: [{ type: 'audio', payload: { url: 'https://okcdn.ru.example.org/audio' } }],
+  });
+  await app.maxWebhook(voice);
+  await app.drain();
+  assert.match(app.maxCalls.at(-1).body.text, /Не удалось получить аудио/);
+  assert.equal(app.ai.length, 0);
+});
+
+test('миграция сохраняет идентификаторы и состояние существующих черновиков Telegram', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(migrations[0]);
+    db.exec("INSERT INTO updates VALUES (17, 'lease', 50, 1, 100)");
+    db.exec("INSERT INTO drafts VALUES (16, 'saving', '[]', 17, 50, 100)");
+    db.exec(migrations[1]);
+    assert.deepEqual({ ...db.prepare('SELECT id, finished FROM updates').get() }, { id: '17', finished: 1 });
+    assert.deepEqual({ ...db.prepare('SELECT id, state, holder FROM drafts').get() }, {
+      id: '16', state: 'saving', holder: '17',
+    });
+    db.exec("INSERT INTO updates VALUES ('max-17', 'new', 50, 0, 100)");
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM updates').get().count, 2);
+  } finally {
+    db.close();
+  }
+});
+
+test('потребитель очереди принимает ранее отправленные события Telegram', async (t) => {
+  const app = setup(t);
+  app.pending.push({ update_id: 200, message: app.content({ text: '/start' }) });
+  await app.drain();
+  assert.match(app.replies[0].text, /Пришли голосовое или текст/);
 });

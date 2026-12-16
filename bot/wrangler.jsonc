@@ -20,6 +20,8 @@
   },
   "vars": {
     "OWNER_ID": "",
+    "MAX_OWNER_ID": "",
+    "MAX_RELAY_URL": "",
     "GITHUB_REPOSITORY": "",
     "GITHUB_BRANCH": "main",
     "VAULT_PREFIX": "vault",

@@ -5,7 +5,8 @@
   "private": true,
   "scripts": {
     "test": "node --test",
-    "register": "node scripts/register.mjs"
+    "register": "node scripts/register.mjs",
+    "register:max": "node scripts/register-max.mjs"
   },
   "engines": { "node": ">=22.19.0" }
 }
