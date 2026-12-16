@@ -1,5 +1,6 @@
 import { answer, calendar, interpret, textLimit, transcribe } from './assistant.mjs';
-import { relevantPassages, vault } from './github.mjs';
+import { vault } from './github.mjs';
+import { formatDraft, openTasks, relevantPassages } from './knowledge.mjs';
 import { maxEvent, maxMessenger } from './max.mjs';
 import { UserError } from './media.mjs';
 import { telegram } from './telegram.mjs';
@@ -46,12 +47,9 @@ async function preview(client, db, chatId, id, actions, transcript) {
   ).bind(id, JSON.stringify(actions), Date.now() + DAY).first();
   const current = draft ?? await db.prepare('SELECT actions, state FROM drafts WHERE id = ?').bind(id).first();
   if (current.state && current.state !== 'pending') return;
-  const items = JSON.parse(current.actions).map((action, index) => {
-    const type = action.kind === 'task' ? 'задача' : 'заметка';
-    return `${index + 1}. ${type}: ${action.title}${action.due ? ` — ${action.due}` : ''}${action.body ? `\n${action.body}` : ''}`;
-  });
+  const items = formatDraft(JSON.parse(current.actions));
   const prefix = transcript ? `Распознала: «${textLimit(transcript, 380)}»\n\n` : '';
-  await client.send(chatId, `${prefix}Проверь перед сохранением\n\n${items.join('\n\n')}`, [
+  await client.send(chatId, `${prefix}Проверь перед сохранением\n\n${items}`, [
     { text: 'Сохранить', data: `save:${id}` },
     { text: 'Отмена', data: `cancel:${id}` },
   ]);
@@ -95,16 +93,6 @@ async function handleCallback(client, env, update) {
   await db.prepare("UPDATE drafts SET state = 'saved', actions = '[]' WHERE id = ? AND holder = ?")
     .bind(id, updateId).run();
   await client.send(chatId, `Сохранено в хранилище Obsidian\n${paths.map((path) => path.split('/').slice(-2).join('/')).join('\n')}`);
-}
-
-function openTasks(files, period, dates) {
-  return files.flatMap(({ text }) => text.split(/\r?\n/).flatMap((line) => {
-    const match = /^\s*- \[ \] (.+?)(?:\s+📅 (\d{4}-\d{2}-\d{2}))?\s*$/.exec(line);
-    if (!match) return [];
-    const [, title, due] = match;
-    if (period === 'week' && (!due || due < dates.today || due > dates.endOfWeek)) return [];
-    return [{ title: textLimit(title, 110), due }];
-  })).sort((first, second) => (first.due || '9999').localeCompare(second.due || '9999'));
 }
 
 async function showTasks(client, storage, chatId, period, dates) {

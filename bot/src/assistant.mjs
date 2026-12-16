@@ -9,13 +9,13 @@ const object = (properties) => ({
 });
 const string = { type: 'string' };
 const intentSchema = object({
-  mode: { enum: ['actions', 'question', 'tasks', 'clarify'] },
+  mode: { type: 'string', enum: ['actions', 'question', 'tasks', 'clarify'] },
   query: string,
-  period: { enum: ['all', 'week'] },
+  period: { type: 'string', enum: ['all', 'week'] },
   actions: {
     type: 'array',
     maxItems: 6,
-    items: object({ kind: { enum: ['task', 'note'] }, title: string, body: string, due: nullableDate }),
+    items: object({ kind: { type: 'string', enum: ['task', 'note'] }, title: string, body: string, due: nullableDate }),
   },
 });
 const answerSchema = object({ answer: string, sources: { type: 'array', items: { type: 'integer' } } });

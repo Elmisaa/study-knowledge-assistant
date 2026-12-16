@@ -5,6 +5,7 @@
   "private": true,
   "scripts": {
     "test": "node --test",
+    "local": "node local/cli.mjs",
     "register": "node scripts/register.mjs",
     "register:max": "node scripts/register-max.mjs"
   },

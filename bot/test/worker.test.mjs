@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import worker from '../src/worker.mjs';
 import { calendar, interpret } from '../src/assistant.mjs';
-import { relevantPassages } from '../src/github.mjs';
+import { relevantPassages } from '../src/knowledge.mjs';
 
 const fixture = readFileSync(new URL('../../demo-vault/vault/Конспекты/Структура защиты.md', import.meta.url), 'utf8');
 const migrations = ['0001_initial.sql', '0002_messenger_ids.sql'].map((name) =>
