@@ -1,0 +1,11 @@
+{
+  "name": "study-knowledge-assistant",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test",
+    "register": "node scripts/register.mjs"
+  },
+  "engines": { "node": ">=22.19.0" }
+}
