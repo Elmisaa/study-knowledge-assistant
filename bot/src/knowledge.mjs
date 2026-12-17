@@ -1,4 +1,5 @@
 import { textLimit } from './assistant.mjs';
+import { nextDate } from './planning.mjs';
 
 export function tokenize(text) {
   const words = text.toLowerCase().replaceAll('ё', 'е').match(/[\p{L}\p{N}]+/gu) ?? [];
@@ -35,25 +36,34 @@ export function markdownRecords(draftId, actions) {
     const slug = action.title.toLowerCase().match(/[\p{L}\p{N}]+/gu)?.join('-').slice(0, 64) || 'запись';
     const title = action.title.replace(/[<>\[\]\\]/g, '');
     const content = task
-      ? `# ${title}\n\n- [ ] ${title}${action.due ? ` 📅 ${action.due}` : ''}\n${action.body ? `\n${action.body}\n` : ''}`
+      ? `# ${title}\n\n- [ ] ${title}${action.due ? ` 📅 ${action.due}` : ''}${action.time ? ` 🕒 ${action.time}` : ''}\n${action.body ? `\n${action.body}\n` : ''}`
       : `# ${title}\n\n${action.body}\n`;
     return { path: `${task ? 'Задачи' : 'Заметки'}/${key}-${slug}.md`, content };
   });
 }
 
 export function openTasks(files, period, dates) {
+  const day = { today: dates.today, tomorrow: nextDate(dates.today), date: dates.selected }[period];
   return files.flatMap(({ text }) => text.split(/\r?\n/).flatMap((line) => {
-    const match = /^\s*- \[ \] (.+?)(?:\s+📅 (\d{4}-\d{2}-\d{2}))?\s*$/.exec(line);
+    const match = /^\s*- \[ \] (.+?)(?:\s+📅 (\d{4}-\d{2}-\d{2})(?:\s+🕒 (\d{2}:\d{2}))?)?\s*$/.exec(line);
     if (!match) return [];
-    const [, title, due] = match;
+    const [, title, due, time] = match;
     if (period === 'week' && (!due || due < dates.today || due > dates.endOfWeek)) return [];
-    return [{ title: textLimit(title, 110), due }];
-  })).sort((first, second) => (first.due || '9999').localeCompare(second.due || '9999'));
+    if (period === 'overdue' && (!due || due >= dates.today)) return [];
+    if (day && due !== day) return [];
+    return [{ title: textLimit(title, 110), due, time }];
+  })).sort((first, second) => (first.due || '9999').localeCompare(second.due || '9999')
+    || (first.time || '').localeCompare(second.time || ''));
+}
+
+export function taskLine({ title, due, time }) {
+  return `— ${title}${due ? ` (${due}${time ? ' ' + time : ''})` : ''}`;
 }
 
 export function formatDraft(actions) {
   return actions.map((action, index) => {
     const type = action.kind === 'task' ? 'задача' : 'заметка';
-    return `${index + 1}. ${type}: ${action.title}${action.due ? ` — ${action.due}` : ''}${action.body ? `\n${action.body}` : ''}`;
+    const date = [action.due, action.time].filter(Boolean).join(' ');
+    return `${index + 1}. ${type}: ${action.title}${date ? ` — ${date}` : ''}${action.body ? `\n${action.body}` : ''}`;
   }).join('\n\n');
 }

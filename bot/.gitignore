@@ -6,3 +6,5 @@ wrangler.local.jsonc
 
 .venv/
 __pycache__/
+
+local/mac-calendar/.build/

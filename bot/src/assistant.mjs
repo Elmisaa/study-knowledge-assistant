@@ -1,4 +1,5 @@
 import { UserError } from './media.mjs';
+import { validDate } from './planning.mjs';
 
 const nullableDate = { type: ['string', 'null'] };
 const object = (properties) => ({
@@ -9,13 +10,19 @@ const object = (properties) => ({
 });
 const string = { type: 'string' };
 const intentSchema = object({
-  mode: { type: 'string', enum: ['actions', 'question', 'tasks', 'clarify'] },
+  mode: { type: 'string', enum: ['actions', 'question', 'tasks', 'agenda', 'move', 'clarify'] },
   query: string,
-  period: { type: 'string', enum: ['all', 'week'] },
+  period: { type: 'string', enum: ['all', 'week', 'today', 'tomorrow', 'date', 'overdue'] },
+  date: nullableDate,
   actions: {
     type: 'array',
     maxItems: 6,
-    items: object({ kind: { type: 'string', enum: ['task', 'note'] }, title: string, body: string, due: nullableDate }),
+    items: object({
+      kind: { type: 'string', enum: ['task', 'note', 'event', 'reminder'] },
+      title: string, body: string, due: nullableDate, time: { type: ['string', 'null'] },
+      durationMinutes: { type: ['integer', 'null'] },
+      repeatDays: { type: ['integer', 'null'] },
+    }),
   },
 });
 const answerSchema = object({ answer: string, sources: { type: 'array', items: { type: 'integer' } } });
@@ -76,42 +83,72 @@ export async function transcribe(env, audio) {
   return textLimit(text, 2500);
 }
 
-function validDate(value) {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const date = new Date(`${value}T00:00:00Z`);
-  return Number.isFinite(date.valueOf()) && date.toISOString().slice(0, 10) === value;
-}
-
-export async function interpret(env, text, today) {
+export async function interpret(env, text, today, previousRequest = '') {
   const timeZone = env.TIME_ZONE || 'Europe/Moscow';
   const result = await structured(env, [
     'Интерпретируй русский запрос личного ассистента. Данные передаются в JSON.',
-    'actions: пользователь просит записать заметку, создать задачу или составить план. План разбей максимум на шесть задач. Одно сообщение может включать заметки и задачи.',
-    'question: пользователь спрашивает о заметках. В query передай поисковый запрос. tasks: нужен список задач, period=week для текущей недели, иначе all.',
-    'clarify: запрос неоднозначен. Запиши в query один короткий уточняющий вопрос. Для всех режимов кроме actions верни пустой actions.',
+    'actions: пользователь просит записать заметку, создать задачу, внести событие в календарь или поставить напоминание. План разбей максимум на шесть действий.',
+    'kind=task — дело для списка задач, даже если указан срок или время. kind=event — пользователь явно просит добавить событие в календарь, либо записать встречу или приём на определённый час. Если просит и задачу, и событие, верни две записи. Замечание «темы укажу позже» можно записать в body задачи.',
+    'kind=reminder — пользователь просит уведомление в конкретное время. Для ежедневных напоминаний заполни repeatDays общей длительностью курса. Если нужно утром и вечером — верни два reminder с одинаковым числом дней и разным временем. Если вместо точного времени сказано «утром» или «вечером», спроси о нужных часах одним вопросом и верни clarify. Если день начала напоминаний не указан, используй сегодняшнюю дату.',
+    'question: пользователь спрашивает о заметках. В query передай поисковый запрос. tasks: пользователь спрашивает о делах или просроченных задачах. agenda: спрашивает о расписании, событиях или о том, что в календаре.',
+    'Для tasks и agenda заполни period: today (сегодня), tomorrow (завтра), week (до конца текущей недели), date (конкретный день, заполни date в формате YYYY-MM-DD), overdue (просрочено, только tasks) или all (все дела, только tasks). Без периода для agenda верни today. В остальных случаях date=null.',
+    'move: пользователь просит перенести существующее событие календаря. Передай заголовок для поиска в query, исходную дату в date или null, если она не указана. В actions верни один event с новой датой и временем. Если время должно сохраниться или не указано, time=null. Если перенос просит на другое время того же дня и известна исходная дата, используй её. Если новая дата неясна, верни clarify.',
+    'clarify: для неоднозначного запроса запиши в query один короткий уточняющий вопрос. Если previousRequest заполнен и новое сообщение отвечает на уточнение, собери команду из обоих сообщений. Если новая фраза самостоятельная, используй её отдельно. Для режимов кроме actions и move верни пустой actions.',
     'Для каждой записи на русском дай краткий title и body. Сохраняй факты и смысл запроса. У заметки body обязателен. Для отсутствующего срока верни null.',
-    'Для явно указанного срока преобразуй дату в YYYY-MM-DD с учётом сегодняшней даты, часового пояса и ближайшего будущего дня недели. При двусмысленности уточни. Для плана соблюдай конечный срок.',
-    'Для неиспользуемого query верни пустую строку, для неиспользуемого period верни all.',
-  ].join(' '), { text, today, timeZone }, 'intent', intentSchema, 1200);
+    'Преобразуй даты в YYYY-MM-DD с учётом сегодняшней даты и часового пояса. «В эту пятницу» относится к текущей неделе, «во вторник через неделю» — к следующей. При двусмысленности уточни.',
+    'Для точного времени верни time в формате HH:MM и заполни due. Если явно указана длительность или время окончания, вычисли durationMinutes. В остальных случаях верни null. Для разового события или напоминания repeatDays=null. Для заметок due, time, durationMinutes и repeatDays равны null.',
+    'Для неиспользуемого query верни пустую строку, для неиспользуемого period верни all, для неиспользуемого date верни null. Запрос на удаление или завершение существующего дела не преобразуй в создание нового.',
+  ].join(' '), { text, previousRequest, today, timeZone }, 'intent', intentSchema, 1400);
 
-  if (['question', 'tasks', 'clarify'].includes(result?.mode)) {
-    return { mode: result.mode, query: textLimit(result.query, 500), period: result.period };
+  if (['question', 'tasks', 'agenda', 'clarify'].includes(result?.mode)) {
+    const allowed = ['today', 'tomorrow', 'week', 'date'];
+    if (result.mode === 'tasks') allowed.push('all', 'overdue');
+    const period = allowed.includes(result.period) ? result.period : result.mode === 'agenda' ? 'today' : 'all';
+    if (period === 'date' && !validDate(result.date)) throw new UserError('Уточни дату, пожалуйста.');
+    return { mode: result.mode, query: textLimit(result.query, 500), period, date: result.date };
   }
-  if (result?.mode !== 'actions' || !Array.isArray(result.actions)
+  if (!['actions', 'move'].includes(result?.mode) || !Array.isArray(result.actions)
     || result.actions.length < 1 || result.actions.length > 6) {
     throw new UserError('Уточни, что нужно сделать: записать заметку, поставить задачу или найти информацию.');
   }
   const actions = result.actions.map((entry) => {
     const title = textLimit(entry?.title, 100).replace(/[\r\n\t]+/g, ' ').trim();
     const body = textLimit(entry?.body, 450).trim();
-    if (!title || !['task', 'note'].includes(entry?.kind) || (entry.kind === 'note' && !body)) {
+    if (!title || !['task', 'note', 'event', 'reminder'].includes(entry?.kind) || (entry.kind === 'note' && !body)) {
       throw new UserError('Уточни название и содержание записи.');
     }
-    if (entry.kind === 'task' && entry.due !== null && !validDate(entry.due)) {
+    const calendarItem = ['event', 'reminder'].includes(entry.kind);
+    if ((calendarItem || entry.kind === 'task' && entry.due !== null) && !validDate(entry.due)) {
       throw new UserError('Уточни срок задачи, пожалуйста.');
     }
-    return { kind: entry.kind, title, body, due: entry.kind === 'task' ? entry.due : null };
+    const action = { kind: entry.kind, title, body, due: entry.kind === 'note' ? null : entry.due };
+    if (entry.kind === 'reminder' && entry.time == null) throw new UserError('Уточни время напоминания, пожалуйста.');
+    if (entry.kind !== 'note' && entry.time != null) {
+      if (!action.due || typeof entry.time !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(entry.time)) {
+        throw new UserError('Уточни дату и время начала, пожалуйста.');
+      }
+      if (entry.durationMinutes != null
+        && (!Number.isInteger(entry.durationMinutes) || entry.durationMinutes < 1 || entry.durationMinutes > 1440)) {
+        throw new UserError('Уточни длительность события, пожалуйста.');
+      }
+      action.time = entry.time;
+      if (entry.durationMinutes != null) action.durationMinutes = entry.durationMinutes;
+    }
+    if (entry.kind === 'reminder' && entry.repeatDays != null) {
+      if (!Number.isInteger(entry.repeatDays) || entry.repeatDays < 1 || entry.repeatDays > 90) {
+        throw new UserError('Уточни число дней для напоминания. Доступно от 1 до 90 дней.');
+      }
+      action.repeatDays = entry.repeatDays;
+    }
+    return action;
   });
+  if (result.mode === 'move') {
+    const title = textLimit(result.query, 100).trim();
+    if (!title || actions.length !== 1 || actions[0].kind !== 'event' || (result.date != null && !validDate(result.date))) {
+      throw new UserError('Укажи название события и когда его нужно перенести.');
+    }
+    return { mode: 'move', title, date: result.date, action: actions[0] };
+  }
   return { mode: 'actions', actions };
 }
 

@@ -6,6 +6,7 @@
   "scripts": {
     "test": "node --test",
     "local": "node local/cli.mjs",
+    "auth:google": "node scripts/google-auth.mjs",
     "register": "node scripts/register.mjs",
     "register:max": "node scripts/register-max.mjs"
   },

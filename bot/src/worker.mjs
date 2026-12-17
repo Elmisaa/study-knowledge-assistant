@@ -1,14 +1,19 @@
 import { answer, calendar, interpret, textLimit, transcribe } from './assistant.mjs';
+import { googleCalendar } from './google-calendar.mjs';
 import { vault } from './github.mjs';
-import { formatDraft, openTasks, relevantPassages } from './knowledge.mjs';
+import { formatDraft, openTasks, relevantPassages, taskLine } from './knowledge.mjs';
 import { maxEvent, maxMessenger } from './max.mjs';
 import { UserError } from './media.mjs';
+import {
+  agendaRange, calendarConflicts, calendarDraft, calendarReceipt, formatAgenda, planningCommand,
+  prepareMove, publishEvents, scheduleActions,
+} from './planning.mjs';
 import { telegram } from './telegram.mjs';
 
 const DAY = 86_400_000;
 const LEASE_MS = 90_000;
 
-const help = 'Пришли голосовое или текст. Я могу создать задачу или заметку, предложить план и найти информацию по заметкам. Команда /tasks показывает открытые задачи. Записи сохраняются после подтверждения.';
+const help = 'Пришли голосовое или текст. Команда /tasks показывает открытые задачи, /tasks overdue — просроченные. /calendar week показывает события до воскресенья, если календарь подключён. Записи сохраняются после подтверждения.';
 const channels = {
   '/telegram': { kind: 'telegram', header: 'X-Telegram-Bot-Api-Secret-Token', secret: 'WEBHOOK_SECRET', parse: telegramEvent },
   '/max': { kind: 'max', header: 'X-Max-Bot-Api-Secret', secret: 'MAX_WEBHOOK_SECRET', parse: maxEvent },
@@ -41,13 +46,15 @@ function configured(channel, env) {
   return env.OWNER_ID && env.TELEGRAM_TOKEN;
 }
 
-async function preview(client, db, chatId, id, actions, transcript) {
+async function preview(client, db, chatId, id, actions, transcript, provider) {
   const draft = await db.prepare(
     'INSERT INTO drafts(id, actions, expires_at) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING actions',
   ).bind(id, JSON.stringify(actions), Date.now() + DAY).first();
   const current = draft ?? await db.prepare('SELECT actions, state FROM drafts WHERE id = ?').bind(id).first();
   if (current.state && current.state !== 'pending') return;
-  const items = formatDraft(JSON.parse(current.actions));
+  const records = JSON.parse(current.actions);
+  const items = formatDraft(records.filter((record) => !record.calendar))
+    + calendarDraft(records, provider) + await calendarConflicts(records, provider);
   const prefix = transcript ? `Распознала: «${textLimit(transcript, 380)}»\n\n` : '';
   await client.send(chatId, `${prefix}Проверь перед сохранением\n\n${items}`, [
     { text: 'Сохранить', data: `save:${id}` },
@@ -65,40 +72,56 @@ async function handleCallback(client, env, update) {
   const db = env.DB;
   if (operation === 'cancel') {
     const canceled = await db.prepare(
-      "UPDATE drafts SET state = 'canceled', actions = '[]' WHERE id = ? AND state = 'pending' AND expires_at > ? RETURNING id",
+      "UPDATE drafts SET state = 'canceled', actions = '[]' WHERE id = ? AND state = 'pending' AND saved_paths IS NULL AND expires_at > ? RETURNING id",
     ).bind(id, now).first();
     await client.send(chatId, canceled ? 'Отменено.' : 'Этот черновик уже обработан, обрабатывается или устарел.');
     return;
   }
 
   const draft = await db.prepare(
-    "UPDATE drafts SET state = 'saving', locked_until = ?, holder = ? WHERE id = ? AND expires_at > ? AND (state = 'pending' OR (state = 'saving' AND (locked_until < ? OR holder = ?))) RETURNING actions",
+    "UPDATE drafts SET state = 'saving', locked_until = ?, holder = ? WHERE id = ? AND expires_at > ? AND (state = 'pending' OR (state = 'saving' AND (locked_until < ? OR holder = ?))) RETURNING actions, saved_paths",
   ).bind(now + LEASE_MS, updateId, id, now, now, updateId).first();
   if (!draft) {
-    const row = await db.prepare('SELECT state FROM drafts WHERE id = ? AND expires_at > ?').bind(id, now).first();
+    const row = await db.prepare('SELECT state, receipt FROM drafts WHERE id = ? AND expires_at > ?').bind(id, now).first();
     const status = { saved: 'Уже сохранено.', canceled: 'Черновик отменён.', saving: 'Записи уже сохраняются.' };
-    await client.send(chatId, status[row?.state] ?? 'Черновик устарел. Пришли запрос ещё раз.');
+    await client.send(chatId, row?.receipt || status[row?.state] || 'Черновик устарел. Пришли запрос ещё раз.');
     return;
   }
 
   const storage = vault(env);
+  const actions = JSON.parse(draft.actions);
+  const localRecords = actions.filter((action) => !action.calendar);
   let paths;
   try {
-    paths = await storage.save(id, JSON.parse(draft.actions));
+    paths = draft.saved_paths ? JSON.parse(draft.saved_paths) : localRecords.length ? await storage.save(id, localRecords) : [];
+    if (!draft.saved_paths) {
+      await db.prepare('UPDATE drafts SET saved_paths = ? WHERE id = ? AND holder = ?')
+        .bind(JSON.stringify(paths), id, updateId).run();
+    }
   } catch (error) {
     await db.prepare("UPDATE drafts SET state = 'pending', holder = NULL, locked_until = NULL WHERE id = ? AND holder = ?")
       .bind(id, updateId).run();
     throw error;
   }
-  await db.prepare("UPDATE drafts SET state = 'saved', actions = '[]' WHERE id = ? AND holder = ?")
-    .bind(id, updateId).run();
-  await client.send(chatId, `Сохранено в хранилище Obsidian\n${paths.map((path) => path.split('/').slice(-2).join('/')).join('\n')}`);
+  const provider = googleCalendar(env);
+  const result = await publishEvents(`cloud:${env.GITHUB_REPOSITORY}:${chatId}:${id}`, actions, provider);
+  const note = calendarReceipt(result, 'Сохранено в Google Calendar');
+  const receipt = (paths.length ? `Сохранено в хранилище Obsidian\n${paths.map((path) => path.split('/').slice(-2).join('/')).join('\n')}` + note : note.trim());
+  if (result.pending.length) {
+    await db.prepare("UPDATE drafts SET state = 'pending', holder = NULL, locked_until = NULL WHERE id = ? AND holder = ?")
+      .bind(id, updateId).run();
+    await client.send(chatId, receipt, [{ text: 'Повторить запись в календарь', data: `save:${id}` }]);
+    return;
+  }
+  await db.prepare("UPDATE drafts SET state = 'saved', actions = '[]', receipt = ? WHERE id = ? AND holder = ?")
+    .bind(note ? receipt : null, id, updateId).run();
+  await client.send(chatId, receipt);
 }
 
 async function showTasks(client, storage, chatId, period, dates) {
   const { files, limited } = await storage.list({ tasksOnly: true });
   const tasks = openTasks(files, period, dates);
-  const rows = tasks.slice(0, 20).map(({ title, due }) => `— ${title}${due ? ` (${due})` : ''}`);
+  const rows = tasks.slice(0, 20).map(taskLine);
   const suffix = limited || tasks.length > 20 ? '\nПоказана часть списка.' : '';
   await client.send(chatId, rows.length ? `Открытые задачи\n${rows.join('\n')}${suffix}` : `Открытые задачи не найдены.${suffix}`);
 }
@@ -128,18 +151,41 @@ async function handleUpdate(env, update, client) {
       await client.send(chatId, help);
       return;
     }
-    const dates = calendar(env.TIME_ZONE || 'Europe/Moscow', update.timestamp || Date.now());
-    if (/^\/tasks(?:@\w+)?(?:\s|$)/.test(text ?? '')) {
-      await showTasks(client, vault(env), chatId, 'all', dates);
+    const timeZone = env.TIME_ZONE || 'Europe/Moscow';
+    const dates = calendar(timeZone, update.timestamp || Date.now());
+    const provider = googleCalendar(env);
+    const command = planningCommand(text);
+    if (command?.command === 'tasks') {
+      await showTasks(client, vault(env), chatId, command.period, { ...dates, selected: command.date });
+      return;
+    }
+    if (command?.command === 'calendar') {
+      await client.send(chatId, await formatAgenda(provider, agendaRange(command.period, dates, command.date, timeZone)));
       return;
     }
     if (update.voice) text = await transcribe(env, await client.audio(update.voice));
     if (!text) throw new UserError('Отправь голосовое или текстовое сообщение.');
-    const intent = await interpret(env, textLimit(text, 2500), dates.today);
+    const input = textLimit(text, 2500);
+    const conversation = `${update.channel}:${chatId}`;
+    const awaiting = await env.DB.prepare('SELECT input FROM clarifications WHERE id = ? AND expires_at > ?')
+      .bind(conversation, Date.now()).first();
+    const intent = await interpret(env, input, dates.today, awaiting?.input);
+    if (intent.mode === 'clarify') {
+      await env.DB.prepare(
+        'INSERT INTO clarifications(id, input, expires_at) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET input = excluded.input, expires_at = excluded.expires_at',
+      ).bind(conversation, textLimit([awaiting?.input, input].filter(Boolean).join('\n'), 2500), Date.now() + 600_000).run();
+    } else if (awaiting) {
+      await env.DB.prepare('DELETE FROM clarifications WHERE id = ?').bind(conversation).run();
+    }
     if (intent.mode === 'actions') {
-      await preview(client, env.DB, chatId, update.id, intent.actions, update.voice && text);
+      await preview(client, env.DB, chatId, update.id, scheduleActions(intent.actions, provider, timeZone), update.voice && text, provider);
+    } else if (intent.mode === 'move') {
+      const action = await prepareMove(intent, provider, dates.today, timeZone);
+      await preview(client, env.DB, chatId, update.id, [action], update.voice && text, provider);
     } else if (intent.mode === 'tasks') {
-      await showTasks(client, vault(env), chatId, intent.period, dates);
+      await showTasks(client, vault(env), chatId, intent.period, { ...dates, selected: intent.date });
+    } else if (intent.mode === 'agenda') {
+      await client.send(chatId, await formatAgenda(provider, agendaRange(intent.period, dates, intent.date, timeZone)));
     } else if (intent.mode === 'question') {
       await fromKnowledge(client, vault(env), env, chatId, text, intent.query || text);
     } else {
@@ -207,6 +253,7 @@ export default {
           await db.batch([
             db.prepare('DELETE FROM updates WHERE expires_at < ?').bind(now),
             db.prepare('DELETE FROM drafts WHERE expires_at < ?').bind(now),
+            db.prepare('DELETE FROM clarifications WHERE expires_at < ?').bind(now),
           ]).catch(() => {});
         }
       } catch {

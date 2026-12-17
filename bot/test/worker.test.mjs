@@ -7,7 +7,7 @@ import { calendar, interpret } from '../src/assistant.mjs';
 import { relevantPassages } from '../src/knowledge.mjs';
 
 const fixture = readFileSync(new URL('../../demo-vault/vault/Конспекты/Структура защиты.md', import.meta.url), 'utf8');
-const migrations = ['0001_initial.sql', '0002_messenger_ids.sql'].map((name) =>
+const migrations = ['0001_initial.sql', '0002_messenger_ids.sql', '0003_calendar_receipts.sql'].map((name) =>
   readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
 const mockActions = [
   { kind: 'task', title: 'Подготовить слайды', body: '', due: '2026-12-18' },
@@ -41,6 +41,9 @@ function setup(t) {
   const background = [];
   const ai = [];
   const maxCalls = [];
+  const calendarWrites = [];
+  let failCalendar = false;
+  const event = { kind: 'event', title: 'Приём у врача', body: '', due: '2026-12-18', time: '16:00' };
   let writes = 0;
   let raced = false;
   let raceEnabled = false;
@@ -69,10 +72,17 @@ function setup(t) {
         if (input.response_format.json_schema.name === 'grounded_answer') {
           return { choices: [{ message: { content: '{"answer":"Начни с постановки задачи.","sources":[1,99]}' } }] };
         }
-        const { text } = JSON.parse(input.messages[1].content);
+        const { text, previousRequest } = JSON.parse(input.messages[1].content);
         if (text.includes('квота')) throw Object.assign(new Error('daily quota'), { status: 429 });
         if (text.includes('защите')) return { response: JSON.stringify({ mode: 'question', query: 'структура защиты' }) };
         if (text.includes('синапсах')) return { response: JSON.stringify({ mode: 'question', query: 'синапсах' }) };
+        if (text.includes('приём')) return { response: { mode: 'actions', actions: [mockActions[0], event] } };
+        if (text === 'Напомни утром и вечером') return { response: { mode: 'clarify', query: 'На какие часы?' } };
+        if (text === 'В 08:00 и 20:00') {
+          assert.equal(previousRequest, 'Напомни утром и вечером');
+          return { response: { mode: 'actions', actions: ['08:00', '20:00'].map((time) =>
+            ({ ...event, kind: 'reminder', title: 'Напоминание', time, repeatDays: 30 })) } };
+        }
         return { response: JSON.stringify({ mode: 'actions', actions: mockActions }) };
       },
     },
@@ -81,6 +91,19 @@ function setup(t) {
   t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
     const request = new URL(url);
     const route = decodeURIComponent(request.pathname);
+    if (request.hostname === 'oauth2.googleapis.com') return Response.json({ access_token: 'test' });
+    if (request.hostname === 'www.googleapis.com') {
+      if (init.method === 'POST') {
+        const payload = JSON.parse(init.body);
+        calendarWrites.push(payload);
+        if (failCalendar) return new Response(null, { status: 503 });
+        return Response.json({ id: payload.id });
+      }
+      return Response.json({ items: [
+        { id: 'busy', summary: 'Семинар', start: { dateTime: '2026-12-18T16:00:00+03:00' },
+          end: { dateTime: '2026-12-18T17:00:00+03:00' } },
+      ] });
+    }
     if (request.hostname === 'api.telegram.org') {
       if (route.endsWith('/sendMessage')) {
         replies.push(JSON.parse(init.body));
@@ -187,10 +210,54 @@ function setup(t) {
       message: { recipient: maxDialog },
     }),
     enableRace: () => { raceEnabled = true; },
+    calendarWrites,
+    failCalendar: (active) => { failCalendar = active; },
+    enableGoogle: () => Object.assign(env, {
+      GOOGLE_CALENDAR_ID: 'calendar-id', GOOGLE_CLIENT_ID: 'client', GOOGLE_CLIENT_SECRET: 'secret', GOOGLE_REFRESH_TOKEN: 'refresh',
+    }),
     writes: () => writes,
     callback: (id, data) => ({ update_id: id, callback_query: { id: String(id), from, data, message: { chat } } }),
   };
 }
+
+test('облачный календарь показывает пересечение и после частичного сбоя повторяет только календарь', async (t) => {
+  const app = setup(t);
+  app.enableGoogle();
+  await app.webhook({ update_id: 11, message: app.content({ text: 'Запиши приём и задачу' }) });
+  await app.drain();
+  assert.match(app.replies.at(-1).text, /Пересечения[\s\S]*Семинар/);
+  assert.equal(app.calendarWrites.length, 0);
+  const button = app.replies.at(-1).reply_markup.inline_keyboard[0][0].callback_data;
+  app.failCalendar(true);
+  await app.webhook(app.callback(12, button));
+  await app.drain();
+  assert.equal(app.writes(), 1);
+  assert.match(app.replies.at(-1).text, /Не удалось подтвердить запись в календаре/);
+  app.failCalendar(false);
+  await app.webhook(app.callback(13, button));
+  await app.drain();
+  assert.equal(app.writes(), 1);
+  assert.equal(app.calendarWrites.length, 2);
+  assert.equal(app.calendarWrites[0].id, app.calendarWrites[1].id);
+  assert.match(app.replies.at(-1).text, /Сохранено в Google Calendar/);
+});
+
+test('облачное уточнение часов сохраняется между сообщениями и готовит две повторяющиеся записи', async (t) => {
+  const app = setup(t);
+  app.enableGoogle();
+  await app.webhook({ update_id: 21, message: app.content({ text: 'Напомни утром и вечером' }) });
+  await app.drain();
+  assert.match(app.replies.at(-1).text, /На какие часы/);
+  await app.webhook({ update_id: 22, message: app.content({ text: 'В 08:00 и 20:00' }) });
+  await app.drain();
+  assert.match(app.replies.at(-1).text, /08:00[\s\S]*20:00/);
+  const button = app.replies.at(-1).reply_markup.inline_keyboard[0][0].callback_data;
+  await app.webhook(app.callback(23, button));
+  await app.drain();
+  assert.equal(app.writes(), 0);
+  assert.equal(app.calendarWrites.length, 2);
+  assert.ok(app.calendarWrites.every((event) => event.recurrence[0] === 'RRULE:FREQ=DAILY;COUNT=30'));
+});
 
 test('голосовое → черновик → подтверждение → два файла одним коммитом', async (t) => {
   const app = setup(t);

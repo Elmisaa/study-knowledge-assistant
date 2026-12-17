@@ -54,13 +54,18 @@ export async function localVault(directory) {
     return { files: files.sort((a, b) => a.path.localeCompare(b.path, 'ru')), limited };
   }
 
-  async function save(actions) {
-    const id = randomUUID();
+  const journalName = '.assistant-calendar';
+  const journal = join(root, journalName);
+
+  async function save(actions, id = randomUUID(), calendarActions = []) {
     const files = markdownRecords(id, actions);
+    const entries = calendarActions.length ? [...files, {
+      path: `${journalName}/${id}.json`, content: JSON.stringify(calendarActions),
+    }] : files;
     const staged = [];
     const committed = [];
     try {
-      for (const [index, file] of files.entries()) {
+      for (const [index, file] of entries.entries()) {
         const folder = join(root, file.path.split('/')[0]);
         await mkdir(folder).catch((error) => {
           if (error.code !== 'EEXIST') throw error;
@@ -90,5 +95,39 @@ export async function localVault(directory) {
     }
   }
 
-  return { root, list, save };
+  async function pendingCalendar() {
+    const details = await lstat(journal).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (!details) return [];
+    if (!details.isDirectory()) throw new UserError('Папка повторных записей календаря должна быть внутри хранилища.');
+    const records = [];
+    const entries = await opendir(journal);
+    for await (const entry of entries) {
+      if (!entry.isFile() || !/^[a-f0-9-]{36}\.json$/.test(entry.name)) continue;
+      const file = await open(join(journal, entry.name), constants.O_RDONLY | constants.O_NOFOLLOW).catch((error) => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+      });
+      if (!file) continue;
+      try {
+        if ((await file.stat()).size > 32 * 1024) throw new UserError('Повреждена запись повтора календаря.');
+        const actions = JSON.parse(await file.readFile('utf8'));
+        if (!Array.isArray(actions) || !actions.length || actions.length > 6) throw new UserError('Повреждена запись повтора календаря.');
+        records.push({ id: entry.name.slice(0, -5), actions });
+      } finally {
+        await file.close();
+      }
+    }
+    return records;
+  }
+
+  async function finishCalendar(id) {
+    await unlink(join(journal, id + '.json')).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+  }
+
+  return { root, list, save, pendingCalendar, finishCalendar };
 }
