@@ -92,6 +92,15 @@ function setup(t) {
     const request = new URL(url);
     const route = decodeURIComponent(request.pathname);
     if (request.hostname === 'oauth2.googleapis.com') return Response.json({ access_token: 'test' });
+    if (request.hostname === 'p01-caldav.icloud.com') {
+      if (init.method === 'PUT') {
+        calendarWrites.push(init.body);
+        assert.equal(init.headers['If-None-Match'], '*');
+        return new Response(null, { status: 201 });
+      }
+      assert.equal(init.method, 'REPORT');
+      return new Response('<d:multistatus xmlns:d="DAV:"/>', { status: 207 });
+    }
     if (request.hostname === 'www.googleapis.com') {
       if (init.method === 'POST') {
         const payload = JSON.parse(init.body);
@@ -215,10 +224,36 @@ function setup(t) {
     enableGoogle: () => Object.assign(env, {
       GOOGLE_CALENDAR_ID: 'calendar-id', GOOGLE_CLIENT_ID: 'client', GOOGLE_CLIENT_SECRET: 'secret', GOOGLE_REFRESH_TOKEN: 'refresh',
     }),
+    enableIcloud: () => Object.assign(env, {
+      ICLOUD_USERNAME: 'student@example.test', ICLOUD_APP_PASSWORD: 'test',
+      ICLOUD_CALENDAR_URL: 'https://p01-caldav.icloud.com/101/calendars/study/',
+    }),
     writes: () => writes,
     callback: (id, data) => ({ update_id: id, callback_query: { id: String(id), from, data, message: { chat } } }),
   };
 }
+
+test('MAX пишет прямо в выбранный календарь iCloud только после подтверждения', async (t) => {
+  const app = setup(t);
+  app.enableGoogle();
+  app.enableIcloud();
+  await app.maxWebhook(app.maxMessage('appointment', { text: 'Запиши приём и задачу' }));
+  await app.drain();
+  const preview = app.maxCalls.at(-1).body;
+  assert.match(preview.text, /Календарь iCloud/);
+  assert.equal(app.calendarWrites.length, 0);
+  const confirmation = preview.attachments[0].payload.buttons[0][0].payload;
+  const callback = app.maxCallback('appointment-save', confirmation);
+  await app.maxWebhook(callback);
+  await app.drain();
+  assert.deepEqual(app.calendarWrites.map((entry) => typeof entry), ['string']);
+  assert.match(app.calendarWrites[0], /DTSTART:20261218T130000Z/);
+  assert.match(app.maxCalls.at(-1).body.text, /Сохранено в календаре iCloud/);
+  assert.equal(app.writes(), 1);
+  await app.maxWebhook(callback);
+  await app.drain();
+  assert.equal(app.calendarWrites.length, 1);
+});
 
 test('облачный календарь показывает пересечение и после частичного сбоя повторяет только календарь', async (t) => {
   const app = setup(t);

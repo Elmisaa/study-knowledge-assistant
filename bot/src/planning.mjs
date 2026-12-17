@@ -22,7 +22,7 @@ function wallTime(instant, timeZone) {
   return `${read('year')}-${read('month')}-${read('day')}T${read('hour')}:${read('minute')}:${read('second')}`;
 }
 
-function calendarInstant(date, time, timeZone) {
+export function calendarInstant(date, time, timeZone) {
   const wall = `${date}T${time}:00`;
   const utc = Date.parse(wall + 'Z');
   const offsets = new Set([-DAY, 0, DAY].map((delta) =>

@@ -7,8 +7,15 @@
     "test": "node --test",
     "local": "node local/cli.mjs",
     "auth:google": "node scripts/google-auth.mjs",
+    "icloud:list": "node scripts/icloud-list.mjs",
     "register": "node scripts/register.mjs",
     "register:max": "node scripts/register-max.mjs"
   },
-  "engines": { "node": ">=22.19.0" }
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dependencies": {
+    "ical.js": "2.2.1",
+    "saxes": "6.0.0"
+  }
 }

@@ -1,6 +1,6 @@
 # ИИ-ассистент для планирования и ведения базы знаний
 
-Ассистент принимает текст и голосовые, показывает черновик и сохраняет подтверждённые задачи и заметки в Obsidian. Для календаря можно подключить Google Calendar или локальный календарь macOS. Есть просмотр событий, проверка пересечений, перенос и повторяющиеся напоминания.
+Ассистент принимает текст и голосовые, показывает черновик и сохраняет подтверждённые задачи и заметки в Obsidian. Для работы из MAX или Telegram можно подключить календарь iCloud, который уже открыт в приложении «Календарь» на iPhone. Также доступны Google Calendar и локальный календарь macOS. Поддерживаются просмотр событий, проверка пересечений, перенос и повторяющиеся напоминания.
 
 - `bot/` — Worker, локальный режим, адаптеры Telegram и MAX, миграции D1 и тесты.
 - `netlify/functions/max-relay.mjs` — HTTPS-шлюз для MAX с проверкой сертификата.
@@ -13,6 +13,7 @@
 
 ```sh
 cd bot
+npm ci
 npm test
 ```
 
@@ -95,6 +96,34 @@ npm --prefix bot run local -- --vault "/полный/путь/к/папке Obsi
    npm --prefix bot run local -- --vault "/путь/к/Obsidian" --mac-calendar "ID"
    ```
 
+### Подключить календарь iCloud на iPhone
+
+1. На iPhone включи «Календарь iCloud» в настройках iCloud. Во встроенном приложении «Календарь» выбери календарь из раздела iCloud. Для первого прогона можно создать отдельный календарь «Ассистент» в этом разделе. [Настройка iCloud Calendar на iPhone](https://support.apple.com/en-us/guide/icloud/mme4d73a8727/icloud).
+2. В Apple Account включи двухфакторную аутентификацию и в разделе «Вход и безопасность» создай отдельный пароль для приложения. Он используется для входа в CalDAV — интерфейс работы с календарём iCloud по HTTPS. [Пароли приложений Apple](https://support.apple.com/en-us/102654).
+3. В корне проекта установи зависимости и запусти поиск календарей. Команды ввода переменных ниже рассчитаны на zsh. Выбери строку с именем своего календаря и скопируй указанный в ней HTTPS-адрес.
+
+   ```zsh
+   npm --prefix bot ci
+   read -r 'ICLOUD_USERNAME?Адрес Apple Account: '
+   read -rs 'ICLOUD_APP_PASSWORD?Пароль приложения Apple: '; print
+   export ICLOUD_USERNAME ICLOUD_APP_PASSWORD
+   npm --prefix bot run icloud:list
+   unset ICLOUD_USERNAME ICLOUD_APP_PASSWORD
+   ```
+
+4. В папке `bot` разверни обновлённый Worker и добавь три секрета. В `ICLOUD_CALENDAR_URL` введи адрес из предыдущего шага. Для облачного бота настройки iCloud имеют приоритет над Google Calendar. При неполных настройках iCloud календарные команды ждут подключения.
+
+   ```sh
+   npx wrangler@4 deploy
+   npx wrangler@4 secret put ICLOUD_USERNAME
+   npx wrangler@4 secret put ICLOUD_APP_PASSWORD
+   npx wrangler@4 secret put ICLOUD_CALENDAR_URL
+   ```
+
+5. В MAX введи `/calendar week` и проверь список. Попроси добавить тестовое событие с временем, подтверди черновик и открой его на iPhone. Затем попроси перенести это событие и сравни время в чате и в приложении. Для проверки в обратном направлении создай событие на iPhone в том же календаре iCloud и прочитай список через бота. Уведомления показывает приложение «Календарь» в соответствии с настройками устройства.
+
+Календарный адаптер обращается из Cloudflare к выбранному календарю iCloud. Это работает при выключенном Mac. Даты и названия событий передаются в iCloud, а файлы базы знаний остаются в настроенном приватном репозитории GitHub. Полностью локальный вариант с календарём «На моём Mac» описан выше.
+
 ### Подключить Google Calendar
 
 1. В Google Cloud создай проект и включи Google Calendar API. Настрой экран согласия и добавь свой Google-аккаунт в тестовые пользователи, если приложение в статусе Testing. Создай OAuth-клиент типа Desktop app и сохрани его JSON вне репозитория. В настройках своего календаря найди ID календаря. Скрипт использует разрешение на события календарей, которыми владеет пользователь. [Настройка OAuth](https://developers.google.com/identity/protocols/oauth2/native-app), [разрешения Calendar API](https://developers.google.com/workspace/calendar/api/auth).
@@ -137,6 +166,7 @@ npm --prefix bot run local -- --vault "/полный/путь/к/папке Obsi
 
    ```sh
    cd bot
+   npm ci
    npx wrangler@4 login
    npx wrangler@4 d1 create study-assistant
    npx wrangler@4 queues create study-assistant-updates
@@ -172,7 +202,7 @@ MAX и Telegram можно подключить одновременно или 
 
 1. Создай бота на [платформе MAX для партнёров](https://dev.max.ru/docs/chatbots/bots-create/create) и получи токен. Для создания бота нужен верифицированный профиль организации, ИП или самозанятого. Открой личный диалог со своим ботом и нажми «Начать».
 2. Возьми корневой сертификат Минцифры в формате PEM на [Госуслугах](https://www.gosuslugi.ru/landing/crt). API MAX использует эту цепочку TLS. Шлюз добавляет сертификат к доверенным только для своих запросов к API и медиахостам MAX. Для одноразовой регистрации вебхука Node может прочитать тот же PEM через `NODE_EXTRA_CA_CERTS`.
-3. Разверни шлюз на [Netlify Free в пределах квоты](https://docs.netlify.com/build/functions/usage-and-billing/). Подключи этот репозиторий к Netlify, выбери ветку `main` и оставь корень репозитория базовым каталогом. Настройки `netlify.toml` опубликуют только папку `netlify/public` и функцию `/api/max-relay`. В настройках среды функции укажи `MAX_TOKEN`, многострочный `MAX_CA_PEM` и `MAX_RELAY_SECRET`. Для последнего подойдёт отдельное случайное значение из `openssl rand -hex 32`.
+3. Разверни шлюз на [Netlify Free в пределах квоты](https://docs.netlify.com/manage/billing/billing-for-credit-based-plans/credit-based-pricing-plans/). Из корня проекта выполни `npx netlify-cli login` и `npx netlify-cli sites:create`. В настройках среды функции укажи `MAX_TOKEN`, многострочный `MAX_CA_PEM`, `MAX_RELAY_SECRET` и `AWS_LAMBDA_JS_RUNTIME=nodejs24.x`. Для секрета подойдёт отдельное случайное значение из `openssl rand -hex 32`. Опубликуй шлюз командой `npx netlify-cli deploy --prod`. Настройки `netlify.toml` задают папку `netlify/public` и путь к функции `/api/max-relay`.
 4. Укажи `MAX_OWNER_ID` в `bot/wrangler.jsonc`. Это числовой ID твоего аккаунта MAX в виде строки. До регистрации вебхука можно отправить `/start` боту и узнать ID командой из каталога `bot`, запустив её с переменными `MAX_TOKEN` и `NODE_EXTRA_CA_CERTS`:
 
    ```sh

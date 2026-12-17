@@ -1,6 +1,7 @@
 import { answer, calendar, interpret, textLimit, transcribe } from './assistant.mjs';
 import { googleCalendar } from './google-calendar.mjs';
 import { vault } from './github.mjs';
+import { icloudCalendar } from './icloud-calendar.mjs';
 import { formatDraft, openTasks, relevantPassages, taskLine } from './knowledge.mjs';
 import { maxEvent, maxMessenger } from './max.mjs';
 import { UserError } from './media.mjs';
@@ -44,6 +45,18 @@ function messenger(channel, env) {
 function configured(channel, env) {
   if (channel === 'max') return env.MAX_OWNER_ID && (env.MAX_RELAY_URL ? env.MAX_RELAY_SECRET : env.MAX_TOKEN);
   return env.OWNER_ID && env.TELEGRAM_TOKEN;
+}
+
+function cloudCalendar(env) {
+  if (env.ICLOUD_USERNAME || env.ICLOUD_APP_PASSWORD || env.ICLOUD_CALENDAR_URL) {
+    try {
+      return icloudCalendar(env);
+    } catch {
+      // A misconfigured calendar must not interrupt note and task commands.
+      return null;
+    }
+  }
+  return googleCalendar(env);
 }
 
 async function preview(client, db, chatId, id, actions, transcript, provider) {
@@ -103,9 +116,9 @@ async function handleCallback(client, env, update) {
       .bind(id, updateId).run();
     throw error;
   }
-  const provider = googleCalendar(env);
+  const provider = cloudCalendar(env);
   const result = await publishEvents(`cloud:${env.GITHUB_REPOSITORY}:${chatId}:${id}`, actions, provider);
-  const note = calendarReceipt(result, 'Сохранено в Google Calendar');
+  const note = calendarReceipt(result, provider?.savedLabel ?? `Сохранено в ${provider?.label ?? 'календаре'}`);
   const receipt = (paths.length ? `Сохранено в хранилище Obsidian\n${paths.map((path) => path.split('/').slice(-2).join('/')).join('\n')}` + note : note.trim());
   if (result.pending.length) {
     await db.prepare("UPDATE drafts SET state = 'pending', holder = NULL, locked_until = NULL WHERE id = ? AND holder = ?")
@@ -153,7 +166,7 @@ async function handleUpdate(env, update, client) {
     }
     const timeZone = env.TIME_ZONE || 'Europe/Moscow';
     const dates = calendar(timeZone, update.timestamp || Date.now());
-    const provider = googleCalendar(env);
+    const provider = cloudCalendar(env);
     const command = planningCommand(text);
     if (command?.command === 'tasks') {
       await showTasks(client, vault(env), chatId, command.period, { ...dates, selected: command.date });
