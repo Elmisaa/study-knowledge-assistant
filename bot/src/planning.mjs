@@ -192,7 +192,9 @@ export async function formatAgenda(provider, range) {
   let page;
   try {
     page = await provider.list(range, MAX_EVENTS + 1);
-  } catch {
+  } catch (error) {
+    const status = /^(?:Google OAuth|Google Calendar): \d{3}$/.test(error?.message) ? error.message : error?.name;
+    console.warn('Calendar read failed', provider.label, status);
     return `${provider.label} недоступен. Проверь подключение и разрешение на чтение.`;
   }
   const rangeLabel = range.first === range.last ? range.first : `${range.first} — ${range.last}`;

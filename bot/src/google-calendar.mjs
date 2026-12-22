@@ -24,7 +24,7 @@ export function googleCalendar(env, request = fetch) {
 
   async function token() {
     const response = await request(TOKEN_URL, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(6000),
+      method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(6000),
       body: new URLSearchParams({
         client_id: GOOGLE_CLIENT_ID,
         client_secret: GOOGLE_CLIENT_SECRET,
@@ -42,7 +42,7 @@ export function googleCalendar(env, request = fetch) {
     authorization ??= token();
     const access = await authorization;
     return request(path, {
-      ...init, redirect: 'error', signal: AbortSignal.timeout(6000),
+      ...init, redirect: 'manual', signal: AbortSignal.timeout(6000),
       headers: { Authorization: `Bearer ${access}`, 'Content-Type': 'application/json', ...init.headers },
     });
   }

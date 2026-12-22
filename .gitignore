@@ -1,0 +1,10 @@
+# Local Netlify folder
+.netlify
+/client_secret*.json
+/google-calendar*.json
+/calendar.json
+*.pem
+.DS_Store
+/coursework-screenshots/
+/*.docx
+/*.pdf

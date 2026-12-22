@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { request as httpsRequest } from 'node:https';
 import { getCACertificates } from 'node:tls';
-import { MAX_AUDIO_BYTES } from '../../bot/src/media.mjs';
+import { MAX_AUDIO_BYTES, MAX_IMAGE_BYTES } from '../../bot/src/media.mjs';
 import { MAX_API, maxMediaUrl } from '../../bot/src/max.mjs';
 
 const MAX_JSON_BYTES = 64 * 1024;
@@ -67,19 +67,20 @@ export async function maxRelay(request, env, callUpstream = upstream) {
   }
 
   const ca = [...getCACertificates('default'), env.MAX_CA_PEM.replaceAll('\\n', '\n')];
-  if (payload?.operation === 'audio') {
+  const media = payload?.operation;
+  if (media === 'audio' || media === 'image') {
     let url;
     try {
-      url = maxMediaUrl(payload.url);
+      url = maxMediaUrl(payload.url, media);
     } catch {
       return new Response(null, { status: 400 });
     }
     try {
       for (let attempt = 0; attempt < 3; attempt += 1) {
-        const response = await callUpstream(url, { method: 'GET', ca }, MAX_AUDIO_BYTES);
+        const response = await callUpstream(url, { method: 'GET', ca }, media === 'image' ? MAX_IMAGE_BYTES : MAX_AUDIO_BYTES);
         const location = response.headers.get('Location');
         if (response.status < 300 || response.status >= 400 || !location) return response;
-        url = maxMediaUrl(new URL(location, url));
+        url = maxMediaUrl(new URL(location, url), media);
       }
     } catch {
       return new Response(null, { status: 502 });

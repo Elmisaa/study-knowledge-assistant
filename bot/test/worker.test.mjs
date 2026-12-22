@@ -69,6 +69,7 @@ function setup(t) {
       async run(name, input) {
         ai.push({ name, input });
         if (input.audio) return { text: 'На пятницу поставь задачу подготовить слайды. Запиши идею про демонстрацию.' };
+        if (Array.isArray(input.messages[0].content)) return { response: 'Контрольная 22 декабря. Темы: ряды.' };
         if (input.response_format.json_schema.name === 'grounded_answer') {
           return { choices: [{ message: { content: '{"answer":"Начни с постановки задачи.","sources":[1,99]}' } }] };
         }
@@ -133,6 +134,11 @@ function setup(t) {
       assert.equal(init.headers?.Authorization, undefined);
       assert.equal(init.redirect, 'manual');
       return new Response(new Uint8Array([79, 103, 103, 83]));
+    }
+    if (request.hostname === 'photo.okcdn.ru') {
+      assert.equal(init.headers?.Authorization, undefined);
+      assert.equal(init.redirect, 'manual');
+      return new Response(new Uint8Array([255, 216, 255, 224]));
     }
     if (request.hostname === 'api.github.com') {
       assert.equal(init.headers.Authorization, 'Bearer testing');
@@ -232,6 +238,26 @@ function setup(t) {
     callback: (id, data) => ({ update_id: id, callback_query: { id: String(id), from, data, message: { chat } } }),
   };
 }
+
+test('MAX читает фото, а задача из подписи сохраняется только после подтверждения', async (t) => {
+  const app = setup(t);
+  const attachments = [{ type: 'image', payload: { url: 'https://photo.okcdn.ru/test.jpg' } }];
+  await app.maxWebhook(app.maxMessage('photo', { attachments }));
+  await app.drain();
+  assert.match(app.maxCalls.at(-1).body.text, /Контрольная 22 декабря/);
+  assert.equal(app.ai[0].input.messages[0].content[1].image_url.url, 'data:image/jpeg;base64,/9j/4A==');
+  assert.equal(app.ai.length, 1);
+  assert.equal(app.writes(), 0);
+
+  await app.maxWebhook(app.maxMessage('caption', { attachments, text: 'Поставь задачу подготовиться' }));
+  await app.drain();
+  assert.match(JSON.parse(app.ai.at(-1).input.messages[1].content).imageText, /Темы: ряды/);
+  assert.equal(app.writes(), 0);
+  const confirmation = app.maxCalls.at(-1).body.attachments[0].payload.buttons[0][0].payload;
+  await app.maxWebhook(app.maxCallback('image-save', confirmation));
+  await app.drain();
+  assert.equal(app.writes(), 1);
+});
 
 test('MAX пишет прямо в выбранный календарь iCloud только после подтверждения', async (t) => {
   const app = setup(t);

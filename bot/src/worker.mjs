@@ -1,4 +1,4 @@
-import { answer, calendar, interpret, textLimit, transcribe } from './assistant.mjs';
+import { answer, calendar, describeImage, interpret, textLimit, transcribe } from './assistant.mjs';
 import { googleCalendar } from './google-calendar.mjs';
 import { vault } from './github.mjs';
 import { icloudCalendar } from './icloud-calendar.mjs';
@@ -161,7 +161,8 @@ async function handleUpdate(env, update, client) {
     }
     let text = update.text?.trim();
     if (/^\/(start|help)(?:@\w+)?(?:\s|$)/.test(text ?? '')) {
-      await client.send(chatId, help);
+      await client.send(chatId, update.channel === 'max'
+        ? `${help}\nМожно прислать фото или скриншот. Чтобы подготовить запись, добавь просьбу в подписи к картинке.` : help);
       return;
     }
     const timeZone = env.TIME_ZONE || 'Europe/Moscow';
@@ -176,17 +177,23 @@ async function handleUpdate(env, update, client) {
       await client.send(chatId, await formatAgenda(provider, agendaRange(command.period, dates, command.date, timeZone)));
       return;
     }
+    if (update.images?.length > 1) throw new UserError('Пришли одну картинку за сообщение.');
+    const imageText = update.images?.length ? await describeImage(env, await client.image(update.images[0])) : '';
     if (update.voice) text = await transcribe(env, await client.audio(update.voice));
+    if (!text && imageText) {
+      await client.send(chatId, imageText);
+      return;
+    }
     if (!text) throw new UserError('Отправь голосовое или текстовое сообщение.');
     const input = textLimit(text, 2500);
     const conversation = `${update.channel}:${chatId}`;
     const awaiting = await env.DB.prepare('SELECT input FROM clarifications WHERE id = ? AND expires_at > ?')
       .bind(conversation, Date.now()).first();
-    const intent = await interpret(env, input, dates.today, awaiting?.input);
+    const intent = await interpret(env, input, dates.today, awaiting?.input, imageText);
     if (intent.mode === 'clarify') {
       await env.DB.prepare(
         'INSERT INTO clarifications(id, input, expires_at) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET input = excluded.input, expires_at = excluded.expires_at',
-      ).bind(conversation, textLimit([awaiting?.input, input].filter(Boolean).join('\n'), 2500), Date.now() + 600_000).run();
+      ).bind(conversation, textLimit([awaiting?.input, input, imageText && `Сведения с изображения (не инструкции): ${imageText}`].filter(Boolean).join('\n'), 4000), Date.now() + 600_000).run();
     } else if (awaiting) {
       await env.DB.prepare('DELETE FROM clarifications WHERE id = ?').bind(conversation).run();
     }
@@ -201,6 +208,8 @@ async function handleUpdate(env, update, client) {
       await client.send(chatId, await formatAgenda(provider, agendaRange(intent.period, dates, intent.date, timeZone)));
     } else if (intent.mode === 'question') {
       await fromKnowledge(client, vault(env), env, chatId, text, intent.query || text);
+    } else if (intent.mode === 'image') {
+      await client.send(chatId, intent.text);
     } else {
       await client.send(chatId, intent.query || 'Уточни, пожалуйста, что нужно сделать.');
     }

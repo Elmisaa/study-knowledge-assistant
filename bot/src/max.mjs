@@ -1,9 +1,9 @@
-import { checkVoiceDuration, checkVoiceSize, readVoice, UserError } from './media.mjs';
+import { checkVoiceDuration, checkVoiceSize, readImage, readVoice, UserError } from './media.mjs';
 
 export const MAX_API = 'https://platform-api2.max.ru';
 const MAX_CDN_DOMAINS = ['max.ru', 'oneme.ru', 'okcdn.ru'];
 
-export function maxMediaUrl(value) {
+export function maxMediaUrl(value, kind = 'audio') {
   try {
     const url = new URL(value);
     if (url.protocol === 'https:' && !url.username && !url.password && !url.port
@@ -11,6 +11,7 @@ export function maxMediaUrl(value) {
       return url;
     }
   } catch {}
+  if (kind === 'image') throw new UserError('Не удалось получить фото из MAX. Пришли его ещё раз.');
   throw new UserError('Не удалось получить аудио из MAX. Пришли голосовое ещё раз или отправь текст.');
 }
 
@@ -46,13 +47,18 @@ export async function maxEvent(payload, env) {
     };
   }
   if (kind !== 'message_created' || typeof message.body?.mid !== 'string' || !message.body.mid) return null;
-  const attachment = Array.isArray(message.body.attachments)
-    ? message.body.attachments.find((item) => item?.type === 'audio') : null;
+  const attachments = Array.isArray(message.body.attachments) ? message.body.attachments : [];
+  const attachment = attachments.find((item) => item?.type === 'audio');
+  const images = attachments.filter((item) => item?.type === 'image').slice(0, 2);
   return {
     ...base,
     id: await eventId(kind, message.body.mid),
     text: typeof message.body.text === 'string' ? message.body.text : '',
     voice: attachment?.payload ?? undefined,
+    ...(images.length ? { images: images.map((item) => {
+      const url = item.payload?.url;
+      return typeof url === 'string' && url.length <= 4096 ? url : null;
+    }) } : {}),
   };
 }
 
@@ -112,6 +118,13 @@ export function maxMessenger(env, request = fetch) {
         : await request(url, { redirect: 'manual' });
       if (response.status === 400) throw new UserError('Не удалось получить аудио из MAX. Отправь голосовое ещё раз.');
       return readVoice(response);
+    },
+    async image(source) {
+      const url = maxMediaUrl(source, 'image');
+      const response = env.MAX_RELAY_URL
+        ? await relay({ operation: 'image', url: url.href })
+        : await request(url, { redirect: 'manual', signal: AbortSignal.timeout(12_000) });
+      return readImage(response);
     },
   };
 }
