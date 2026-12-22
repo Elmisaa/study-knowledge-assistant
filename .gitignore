@@ -1,10 +1,25 @@
-# Local Netlify folder
-.netlify
-/client_secret*.json
-/google-calendar*.json
-/calendar.json
-*.pem
+# Local deployment and build files
+.netlify/
+.wrangler/
+node_modules/
+.venv/
+__pycache__/
 .DS_Store
+
+# Local credentials and deployment settings
+.env*
+.dev.vars*
+wrangler.local.jsonc
+client_secret*.json
+google-calendar*.json
+calendar.json
+*.pem
+*.key
+*.p12
+
+# Coursework files and working notes
 /coursework-screenshots/
+/skills/
+/План_*.md
 /*.docx
 /*.pdf
